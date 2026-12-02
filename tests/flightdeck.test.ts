@@ -53,6 +53,11 @@ import {
   trimRecent,
   startConsult,
   stepSpeed,
+  afterCacheStep,
+  cacheTtlLabel,
+  fmtCacheLeft,
+  CACHE_5M,
+  CACHE_1H,
 } from '../hooks/core'
 import type { Check } from '../types'
 
@@ -278,6 +283,25 @@ test('a window keeps its reset time, drawn as the time left', () => {
   expect(limitOf({ kind: 'spend_limit', percentUsed: 1, resetsAt: 'soon' }).resetsAt).toBe(null)
   expect([fmtResetIn(11_400_000, 0), fmtResetIn(25 * 60_000 + 5_000, 0), fmtResetIn(4 * 86_400_000 + 2 * 3_600_000, 0)]).toEqual(['3h10m', '25m', '4d2h'])
   expect([fmtResetIn(null, 0), fmtResetIn(undefined, 0), fmtResetIn(5, 10)]).toEqual(['', '', ''])
+})
+
+test('the main cache countdown starts at each request that touches the cache, for the lifetime it refreshed', () => {
+  // Nothing touched: unchanged, and no usage at all leaves it alone.
+  expect(afterCacheStep(null, { cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }, 5, CACHE_1H)).toBe(null)
+  expect(afterCacheStep(null, null, 5, CACHE_1H)).toBe(null)
+  // No 5m/1h split reported: the option's guess, marked as one.
+  const guessed = afterCacheStep(null, { cache_read_input_tokens: 9_000 }, 10, CACHE_1H)
+  expect(guessed).toEqual({ at: 10, ttlMs: CACHE_1H, isMeasured: false })
+  expect(cacheTtlLabel(guessed!)).toBe('1h~')
+  // A reported split wins; a 5m write means part of the prefix lapses at 5m.
+  const split = afterCacheStep(guessed, { cache_creation_input_tokens: 500, cache_creation: { ephemeral_5m_input_tokens: 200, ephemeral_1h_input_tokens: 300 } }, 20, CACHE_1H)
+  expect(split).toEqual({ at: 20, ttlMs: CACHE_5M, isMeasured: true })
+  expect(cacheTtlLabel(split!)).toBe('5m')
+  const hour = afterCacheStep(null, { cache_creation_input_tokens: 500, cache_creation: { ephemeral_1h_input_tokens: 500 } }, 30, CACHE_5M)
+  expect(hour).toEqual({ at: 30, ttlMs: CACHE_1H, isMeasured: true })
+  // A read-only request keeps the measured lifetime and restarts the clock.
+  expect(afterCacheStep(hour, { cache_read_input_tokens: 40_000 }, 90, CACHE_5M)).toEqual({ at: 90, ttlMs: CACHE_1H, isMeasured: true })
+  expect([fmtCacheLeft(CACHE_1H), fmtCacheLeft(42 * 60_000 + 10_000), fmtCacheLeft(500), fmtCacheLeft(0), fmtCacheLeft(-5)]).toEqual(['1h00', '42:10', '0:01', 'cold', 'cold'])
 })
 
 // ---------------------------------------------------------------- drawing

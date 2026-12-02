@@ -107,6 +107,16 @@
       "type": "boolean",
       "default": true
     },
+    "cacheTtl": {
+      "title": "Cache lifetime",
+      "description": "The main prompt cache's lifetime when the API does not report it: 1h for subscription sessions, 5m for API-key and cloud-provider sessions without promptCacheTtl. The countdown marks a guess with ~.",
+      "type": "string",
+      "options": [
+        "1h",
+        "5m"
+      ],
+      "default": "1h"
+    },
     "statusLine": {
       "title": "Status line",
       "description": "Show context, agents, consults and denials in the status line",

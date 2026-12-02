@@ -40,6 +40,7 @@ export const DEFAULT_USAGE: Usage = {
   isCompactEstimate: false,
   isCompactHooked: false,
   hasFill: false,
+  cache: null,
 }
 export const DEFAULT_ARCHITECT: Architect = { consults: [], ids: [], seen: [], lastAdvice: '' }
 const ZERO: Tally = { rule: 0, ask: 0, cleared: 0, deny: 0 }
@@ -114,6 +115,8 @@ export type Config = {
   palette: Palette
   openOnStart: boolean
   statusLine: boolean
+  /** The prompt cache lifetime assumed when the API does not report the 5m/1h split. */
+  cacheTtlMs: number
 }
 
 const safeRegExp = (source: string, fallback: string) => {
@@ -150,8 +153,51 @@ export const parseConfig = (o: Readonly<Record<string, unknown>>): Config => {
     palette: str('palette', 'theme') === 'pastel' ? 'pastel' : 'theme',
     openOnStart: bool('openOnStart', true),
     statusLine: bool('statusLine', true),
+    cacheTtlMs: str('cacheTtl', '1h') === '5m' ? CACHE_5M : CACHE_1H,
   }
 }
+
+// ---------------------------------------------------------------- prompt cache
+
+export const CACHE_5M = 5 * 60_000
+export const CACHE_1H = 60 * 60_000
+
+type CacheUsage = {
+  cache_read_input_tokens?: number | null
+  cache_creation_input_tokens?: number | null
+  cache_creation?: { ephemeral_5m_input_tokens?: number | null; ephemeral_1h_input_tokens?: number | null } | null
+} | null | undefined
+
+/**
+ * The main cache after one main-loop request sent at `sentAt`: a request that reads or writes the cache
+ * refreshes it. Its lifetime comes from the API's 5m/1h write split when it reports one (a 5m write means
+ * part of the prefix lapses at 5m, so the shorter wins); a request that only reads keeps the last measured
+ * lifetime; with nothing measured, the `cacheTtl` option's guess. Unchanged when the request touched no cache.
+ */
+export const afterCacheStep = (prev: Usage['cache'], u: CacheUsage, sentAt: number, fallbackMs: number): Usage['cache'] => {
+  if (!u) return prev ?? null
+  const read = u.cache_read_input_tokens ?? 0
+  const write = u.cache_creation_input_tokens ?? 0
+  if (read <= 0 && write <= 0) return prev ?? null
+  const w5 = u.cache_creation?.ephemeral_5m_input_tokens ?? 0
+  const w1 = u.cache_creation?.ephemeral_1h_input_tokens ?? 0
+  const measured = w5 > 0 ? CACHE_5M : w1 > 0 ? CACHE_1H : null
+  if (measured !== null) return { at: sentAt, ttlMs: measured, isMeasured: true }
+  if (prev?.isMeasured) return { at: sentAt, ttlMs: prev.ttlMs, isMeasured: true }
+  return { at: sentAt, ttlMs: fallbackMs, isMeasured: false }
+}
+
+/** `42:10` under an hour, `1h00` from there; `cold` once the cache has lapsed. */
+export const fmtCacheLeft = (ms: number) => {
+  if (ms <= 0) return 'cold'
+  const s = Math.ceil(ms / 1000)
+  const m = Math.floor(s / 60)
+  return m < 60 ? `${m}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}`
+}
+
+/** `1h` or `5m`, with a `~` when it is the option's guess rather than the API's report. */
+export const cacheTtlLabel = (c: { ttlMs: number; isMeasured: boolean }) =>
+  `${c.ttlMs >= CACHE_1H ? '1h' : `${Math.round(c.ttlMs / 60_000)}m`}${c.isMeasured ? '' : '~'}`
 
 // ---------------------------------------------------------------- palette
 

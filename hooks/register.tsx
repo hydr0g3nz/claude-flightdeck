@@ -3,6 +3,9 @@ import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type { AgentCard, Architect, Bucket, Check, Gate, Layout, LogLine, Loop, Main, Roster, Turn, Usage, View } from '../types'
 import {
+  afterCacheStep,
+  cacheTtlLabel,
+  fmtCacheLeft,
   DEFAULT_ARCHITECT,
   addCard,
   resumeCard,
@@ -296,7 +299,8 @@ export const register: Register = (on, options) => {
       await refreshStatus($, cfg)
     }
     // The process goes on in another conversation, whose first request may find no fill: no compaction.
-    if (e.reason === 'clear' || e.reason === 'resume') await update($, usage, x => ({ ...normalize(DEFAULT_USAGE, x), hasFill: false }))
+    // A new conversation writes its own cache: the old one's countdown no longer applies.
+    if (e.reason === 'clear' || e.reason === 'resume') await update($, usage, x => ({ ...normalize(DEFAULT_USAGE, x), hasFill: false, cache: null }))
     return next(e)
   })
 
@@ -399,6 +403,14 @@ export const register: Register = (on, options) => {
       const result = await s.result
       const speed = result.usage ? stepSpeed(sentAt, firstAt) : null
       if (speed) await update($, main, m => ({ ...normalize(DEFAULT_MAIN, m), speed }))
+      // The request refreshed the main prompt cache from when it was sent: the countdown starts there.
+      if (result.usage) {
+        const cu = result.usage as Parameters<typeof afterCacheStep>[1]
+        await update($, usage, x => {
+          const n = normalize(DEFAULT_USAGE, x)
+          return { ...n, cache: afterCacheStep(n.cache, cu, sentAt, cfg.cacheTtlMs) }
+        })
+      }
       // Marked here, not at the next request: two compactions can come with one response between them.
       if (result.usage && !hasFill) await update($, usage, x => afterResponse(normalize(DEFAULT_USAGE, x)))
       return result
@@ -678,6 +690,7 @@ export const register: Register = (on, options) => {
     const hasClient = 'Client' in els
     const hasRail = hasClient && !faulted.has(faultKey(e.surface, 'rail.tsx'))
     const hasClock = hasClient && !faulted.has(faultKey(e.surface, 'elapsed.tsx'))
+    const hasCacheClock = hasClient && !faulted.has(faultKey(e.surface, 'cachettl.tsx'))
     const [m, u, a, g, cards, lp, lines, t, r, v, now, mono] = await Promise.all([
       getMain($),
       getUsage($),
@@ -741,6 +754,24 @@ export const register: Register = (on, options) => {
       ) : (
         <Text color={color}>{fmtTimer((endAt ?? now) - since)}</Text>
       )
+
+    // The main prompt cache's time left: `cache 1h 42:10`, counting down while idle; `cold` once lapsed.
+    const cache = u.cache ?? null
+    const cacheW = cache ? 6 + cacheTtlLabel(cache).length + 1 + 5 : 0
+    const cacheTimer = (key: string) => {
+      if (!cache) return null
+      const expiresAt = cache.at + cache.ttlMs
+      return (
+        <Box key={key} flexShrink={0} columnGap={1}>
+          <Text dimColor>{`cache ${cacheTtlLabel(cache)}`}</Text>
+          {hasCacheClock ? (
+            <els.Client key={`${key}-t`} module="./cachettl.tsx" props={{ expiresAt, now, ttlMs: cache.ttlMs, color: C.main, warn: C.amber, cold: C.warn }} />
+          ) : (
+            <Text color={expiresAt <= now ? C.warn : expiresAt - now <= cache.ttlMs / 5 ? C.amber : C.main}>{fmtCacheLeft(expiresAt - now)}</Text>
+          )}
+        </Box>
+      )
+    }
 
     const isTerminal = e.surface === 'terminal'
     // A row of marks (gate checks, loop dots), sized by `marksIn`. Should a surface draw them wider
@@ -859,6 +890,7 @@ export const register: Register = (on, options) => {
             )
           : null}
         {m.speed ? <Text dimColor wrap="truncate">{`last req  ${fmtSpeed(m.speed)}`}</Text> : null}
+        {cacheTimer('main-cache')}
       </Box>
     )
 
@@ -1181,7 +1213,7 @@ export const register: Register = (on, options) => {
 
     // ---- log: whatever rows the other panels leave, 4 to 8
     // The main box's speed line, the legend's gap and the gap above the log are a row each.
-    const used = 2 + legendGap + 5 + (m.speed ? 1 : 0) + 1 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + 3
+    const used = 2 + legendGap + 5 + (m.speed ? 1 : 0) + (cache ? 1 : 0) + 1 + (showArchitect ? 6 : 0) + 6 + (v.gateOpen ? 5 : 0) + (cards.length > cfg.maxCards ? 3 + Math.min(6, cards.length) : 8) + (expandedCard ? 8 : 0) + (lp.length ? 1 : 0) + 3
     const bodyRows = e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 40
     const nLog = logRows(bodyRows, used)
     const shownLines = (viewed ? lines.filter(l => l.agentId === viewed) : lines).slice(-nLog)
@@ -1292,8 +1324,11 @@ export const register: Register = (on, options) => {
       const counts = `${s.rule} allowed · ${s.cleared} ${decider}${s.ask > 0 ? ` · ${s.ask} pending` : ''} · ${s.deny} denied`
       const strip = g.recent.slice(-Math.max(4, marksIn(W - cfg.gateLabel.length - 2 - counts.length, isTerminal)))
       const mg = ctxFill.pct !== null ? gauge(ctxFill.pct, 6) : null
+      // The cache countdown sits at the end of the first row, from 40 columns: the summary keeps its 8 rows.
+      const miniCache = cache && W >= 40
       return (
         <Box flexDirection="column" width={W}>
+          <Box columnGap={1}>
           {line(
             [
               {
@@ -1318,8 +1353,10 @@ export const register: Register = (on, options) => {
               u.costUsd !== null ? { spans: [{ text: `· ${fmtUsd(u.costUsd)}`, dim: true }] } : null,
               showArchitect ? { spans: [{ text: `· ${cfg.architectLabel.toLowerCase()} ${advising ? 'advising' : a.consults.length}`, color: C.arch }] } : null,
             ],
-            W,
+            miniCache ? W - cacheW - 1 : W,
           )}
+          {miniCache ? cacheTimer('mini-cache') : null}
+          </Box>
           {strip.length > 0 ? (
             <Box columnGap={1}>
               <Text dimColor>{cfg.gateLabel.toLowerCase()}</Text>

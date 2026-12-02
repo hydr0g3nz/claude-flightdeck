@@ -41,6 +41,10 @@ export type Usage = {
   /** A main-loop response has come back since the context last started over (a new session, a /clear,
    *  a compaction), so `$.session.usage()` reports a fill until the next compaction. */
   hasFill: boolean
+  /** The main loop's prompt cache: when its last request read or wrote the cache (ms since the epoch),
+   *  and the lifetime that request refreshed. `isMeasured` when the API reported the 5m/1h split, else
+   *  the `cacheTtl` option's guess. Null until a request touches the cache, and after a /clear. */
+  cache?: { at: number; ttlMs: number; isMeasured: boolean } | null
 }
 
 export type Consult = { id: string; at: number; endAt: number | null; moment: Moment; via: string }
